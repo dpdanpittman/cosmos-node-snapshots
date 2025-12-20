@@ -1,449 +1,560 @@
-# Cosmos Chain Backup Service
+# Cosmos Snapshot Service
 
-A production-ready Go service for automated backups of Cosmos SDK full nodes with automatic pruning and cleanup.
+Automated snapshot creation service for Cosmos SDK chains with built-in monitoring and beautiful web UI.
 
-## Features
+## Overview
 
-- **Node lifecycle management** - Starts node, waits for sync, stops gracefully
-- **Automatic sync detection** - Polls RPC endpoint until node is caught up
-- **Database pruning** - Runs `cosmprund` after each backup
-- **Automated backups** - Creates timestamped tar.gz archives
-- **Cleanup** - Maintains only N most recent backups
-- **Prometheus metrics** - Comprehensive metrics endpoint for monitoring
-- **Zabbix integration** - Sends success notifications + metrics scraping
-- **Signal handling** - Graceful shutdown on SIGTERM/SIGINT
-- **Scalable** - Easily configurable for any Cosmos SDK chain
+This service automates the process of creating chain snapshots for Cosmos SDK nodes:
+1. Starts a backup node
+2. Waits for it to sync
+3. Stops the node
+4. Prunes the database (optional)
+5. Creates a compressed snapshot
+6. Cleans up old snapshots
+7. Repeats on configured interval
+
+**Key Features:**
+- ✅ **Multi-chain support** - One Docker image for all chains (Injective, Osmosis, Cosmos Hub, Juno, etc.)
+- ✅ **Beautiful web UI** - Modern landing page to browse and download snapshots
+- ✅ **Full monitoring** via Prometheus metrics
+- ✅ **Health endpoints** for service checks
+- ✅ **Zabbix integration** with smart alerting
+- ✅ **Flag-based config** - Command-line flags with env var fallback
+- ✅ **Auto-organized backups** - Snapshots automatically sectioned by chain
+- ✅ **HashiCorp Nomad ready** with Consul integration
+- ✅ **Structured logging** (JSON or console)
+
+## Architecture
+
+```
+┌─────────────────────────────────────────────────────────────┐
+│                    One Docker Image                         │
+│  ┌──────────┬──────────┬──────────┬──────────┬──────────┐  │
+│  │injectived│ osmosisd │  gaiad   │  junod   │cosmprund │  │
+│  └──────────┴──────────┴──────────┴──────────┴──────────┘  │
+│  ┌─────────────────────────────────────────────────────┐   │
+│  │         Snapshot Service (Go Binary)                │   │
+│  │  • Start node → Sync → Stop → Prune → Backup       │   │
+│  │  • HTTP Health & Metrics                            │   │
+│  │  • Auto-organize by chain                           │   │
+│  └─────────────────────────────────────────────────────┘   │
+└─────────────────────────────────────────────────────────────┘
+                           │
+                           ▼
+         ┌─────────────────────────────────────┐
+         │   Shared Volume: /backups/          │
+         │                                      │
+         │   ├── injective-1/                  │
+         │   │   └── snapshots.tar.gz          │
+         │   ├── osmosis-1/                    │
+         │   │   └── snapshots.tar.gz          │
+         │   └── cosmoshub-4/                  │
+         │       └── snapshots.tar.gz          │
+         └─────────────────────────────────────┘
+                           │
+                           ▼
+         ┌─────────────────────────────────────┐
+         │    Nginx (Beautiful Web UI)         │
+         │                                      │
+         │  🚀 Cosmos Snapshot Service         │
+         │  ┌──────┐ ┌──────┐ ┌──────┐        │
+         │  │ INJ  │ │ OSMO │ │ ATOM │        │
+         │  └──────┘ └──────┘ └──────┘        │
+         └─────────────────────────────────────┘
+```
+
+**Deployment Model:**
+- **Per Chain:** One job/container instance per blockchain
+- **Shared:** Single nginx serves all chains via one web interface
+- **Scalable:** Add new chains by deploying new instances (same image!)
+
+## Why This Over Bash Script?
+
+**Problems with bash script:**
+- ❌ No way to monitor service health
+- ❌ Can't distinguish "creating snapshot" from "crashed"
+- ❌ Zabbix templates alert when node stops (which is expected!)
+- ❌ All errors silenced (`|| true` everywhere)
+- ❌ No metrics on snapshot size, duration, success rate
+
+**This service solves:**
+- ✅ Dedicated health endpoint - know if service is running
+- ✅ Separate metrics for node vs snapshot service
+- ✅ Zabbix template that understands backup workflow
+- ✅ Proper error handling and reporting
+- ✅ Detailed metrics and observability
 
 ## Quick Start
 
-### Build
+### 1. Build Docker Image
+
+The Docker image includes binaries for multiple chains:
 
 ```bash
-go mod download
-go build -o backup-service .
+docker build -t cosmos-snapshot-service:latest .
 ```
 
-### Run
+**Included chains:**
+- Injective (injectived)
+- Osmosis (osmosisd)
+- Cosmos Hub (gaiad)
+- Juno (junod)
 
+### 2. Run the Service
+
+**Using flags (recommended):**
 ```bash
+snapshot-service \
+  --chain-id injective-1 \
+  --binary injectived \
+  --home-dir /data/.injectived
+```
+
+**Using environment variables:**
+```bash
+export CHAIN_ID=injective-1
 export BINARY=injectived
-export HOME_DIR=/home/injectived/.injectived
-export BACKUP_DIR=/home/injectived/.injectived/backups
-export ZABBIX_PROXY=zabbix.example.com
-export HOST=injective-backup-01
-
-./backup-service
+export HOME_DIR=/data/.injectived
+snapshot-service
 ```
 
-### Docker Build
+**Using Docker:**
+```bash
+docker run -v /data:/data \
+  cosmos-snapshot-service:latest \
+  --chain-id injective-1 \
+  --binary injectived \
+  --home-dir /data/.injectived
+```
+
+### 3. Deploy with Nomad
+
+Use the included `snapshot.nomad` job file:
 
 ```bash
-docker build -t cosmos-backup-service:latest .
+nomad job run snapshot.nomad
 ```
 
-**Note:** You'll need to provide `injectived` and `cosmprund` binaries in the Docker image. Update the Dockerfile to copy them from your build images.
+The Nomad job includes:
+- **snapshot-service task** - Creates snapshots automatically
+- **nginx task** - Serves snapshots via beautiful web UI
+
+### 4. Access the Web UI
+
+Navigate to `http://your-host/` to see the snapshot landing page with all available chains.
+
+### 5. Import Zabbix Template
+
+1. Open Zabbix UI → **Data collection** → **Templates**
+2. Click **Import**
+3. Upload `zabbix_template_snapshot.yaml`
+4. Create host with this template
+5. Set macros: `{HOST.IP}`, `{$HEALTH_PORT}`, `{$METRICS_PORT}`
+
+### 6. Verify
+
+```bash
+# Check health
+curl http://localhost:8080/health
+
+# Check status
+curl http://localhost:8080/status
+
+# Check metrics
+curl http://localhost:9090/metrics
+
+# Browse snapshots (if nginx is running)
+curl http://localhost/
+```
 
 ## Configuration
 
-All configuration is via environment variables:
+Configuration via **command-line flags** (preferred) or **environment variables** (fallback).
 
-| Variable | Default | Description |
-|----------|---------|-------------|
-| `BINARY` | `injectived` | Binary name (injectived, gaiad, osmosisd, etc.) |
-| `HOME_DIR` | `/home/injectived/.injectived` | Node home directory |
-| `BACKUP_DIR` | `/home/injectived/.injectived/backups` | Backup destination |
-| `STATUS_URL` | `http://localhost:26657/status` | RPC status endpoint |
-| `POLL_INTERVAL` | `5s` | Sync check interval |
-| `KEEP_BACKUPS` | `2` | Number of backups to retain |
-| `METRICS_PORT` | `9090` | Port for Prometheus metrics endpoint |
-| `ZABBIX_PROXY` | (empty) | Zabbix proxy server |
-| `HOST` | (empty) | Zabbix host identifier |
+**Priority:** Flags > Environment Variables > Defaults
 
-## How It Works
+### Command-Line Flags
 
-### Backup Cycle
+Run `snapshot-service --help` for full documentation.
 
-1. **Start Node** - Launches the blockchain binary with `--home` flag
-2. **Wait for Sync** - Polls `http://localhost:26657/status` every 5s until `catching_up` is `false`
-3. **Get Block Info** - Retrieves block height and time for filename
-4. **Stop Node** - Sends SIGTERM, waits up to 30s, then SIGKILL if needed
-5. **Prune Database** - Runs `cosmprund prune <data-dir>`
-6. **Create Backup** - Archives `data` and `wasm` directories: `<binary>-<height>-<time>.tar.gz`
-7. **Cleanup** - Removes old backups, keeping only N newest
-8. **Notify Zabbix** - Sends `backup.<binary>.status = 1` to Zabbix
-
-### Infinite Loop
-
-The service runs continuously, repeating the backup cycle indefinitely until stopped with SIGTERM/SIGINT.
-
-## Adapting for Other Chains
-
-To use with other Cosmos SDK chains (e.g., Osmosis, Cosmos Hub):
-
+**Required:**
 ```bash
-# Osmosis example
-export BINARY=osmosisd
-export HOME_DIR=/home/osmosis/.osmosisd
-export BACKUP_DIR=/home/osmosis/.osmosisd/backups
-export HOST=osmosis-backup-01
-
-./backup-service
+--chain-id string        Chain identifier (e.g., injective-1)
+--binary string          Chain binary name (e.g., injectived)
+--home-dir string        Chain home directory
 ```
 
+**Snapshot Configuration:**
 ```bash
-# Cosmos Hub example
-export BINARY=gaiad
-export HOME_DIR=/home/gaia/.gaia
-export BACKUP_DIR=/home/gaia/.gaia/backups
-export HOST=cosmoshub-backup-01
-
-./backup-service
+--snapshot-interval duration   Snapshot interval (default: 24h)
+--backup-dir string           Backup directory (default: {HOME_DIR}/backups/{CHAIN_ID})
+--retention-count int         Number of snapshots to keep (default: 2)
+--prune                       Run cosmprund before backup (default: true)
 ```
 
-**Requirements:**
-- The binary must be in `$PATH`
-- `cosmprund` must be in `$PATH`
-- RPC endpoint must be accessible at `STATUS_URL`
-
-## Dependencies
-
-- Go 1.22+
-- `github.com/tidwall/gjson` for JSON parsing
-- `github.com/prometheus/client_golang` for metrics
-- `curl` (runtime)
-- `tar` and `gzip` (runtime)
-- `cosmprund` (runtime)
-- `zabbix_sender` (runtime, optional)
-
-## Logging
-
-Logs are written to stdout in the format:
-
-```
-[2025-12-06T10:30:45Z] [INFO] Starting backup node...
-[2025-12-06T10:30:50Z] [INFO] Waiting for node to finish catching up...
-[2025-12-06T10:35:12Z] [INFO] Node has finished catching up
-[2025-12-06T10:35:22Z] [INFO] Stopping backup node...
-[2025-12-06T10:35:25Z] [INFO] Backup node stopped
-[2025-12-06T10:35:25Z] [INFO] Pruning database...
-[2025-12-06T10:35:30Z] [INFO] Creating backup archive...
-[2025-12-06T10:40:15Z] [INFO] Cleaning up old backups...
-[2025-12-06T10:40:15Z] [INFO] Removed old backup: injectived-12345678-2025-12-05T10-30-00Z.tar.gz
-[2025-12-06T10:40:15Z] [INFO] Backup cycle completed: injectived-12345680-2025-12-06T10-35-20Z.tar.gz
-```
-
-## Error Handling
-
-- Non-critical errors (pruning, zabbix) are logged as warnings but don't stop the cycle
-- Critical errors (node start failure) are logged and skip to the next cycle
-- The service continues running even after errors
-
-## Signal Handling
-
-The service handles SIGTERM and SIGINT gracefully:
-
+**Node Configuration:**
 ```bash
-# Graceful shutdown
-kill <pid>
-
-# Or with Docker
-docker stop <container>
+--rpc-endpoint string    RPC endpoint (default: http://localhost:26657)
+--sync-timeout duration  Max sync wait time (default: 24h)
 ```
 
-The service will:
-1. Stop accepting new backup cycles
-2. Wait for current cycle to complete (if running)
-3. Exit cleanly
-
-## Production Deployment
-
-### Nomad Example
-
-```hcl
-job "injective-backup" {
-  datacenters = ["dc1"]
-  type = "service"
-
-  group "backup" {
-    count = 1
-
-    network {
-      port "metrics" {
-        static = 9090
-        to     = 9090
-      }
-    }
-
-    task "backup-service" {
-      driver = "docker"
-
-      config {
-        image = "cosmos-backup-service:latest"
-
-        volumes = [
-          "/path/to/node/data:/home/injectived/.injectived"
-        ]
-
-        ports = ["metrics"]
-      }
-
-      env {
-        BINARY = "injectived"
-        HOME_DIR = "/home/injectived/.injectived"
-        BACKUP_DIR = "/home/injectived/.injectived/backups"
-        METRICS_PORT = "${NOMAD_PORT_metrics}"
-        ZABBIX_PROXY = "zabbix.example.com"
-        HOST = "injective-backup-01"
-        KEEP_BACKUPS = "3"
-      }
-
-      resources {
-        cpu    = 2000
-        memory = 4096
-      }
-
-      service {
-        name = "injective-backup-metrics"
-        port = "metrics"
-
-        tags = [
-          "metrics",
-          "prometheus"
-        ]
-
-        check {
-          type     = "http"
-          path     = "/metrics"
-          interval = "30s"
-          timeout  = "5s"
-        }
-      }
-    }
-  }
-}
+**Monitoring:**
+```bash
+--health-port string     Health port (default: 8080)
+--metrics-port string    Metrics port (default: 9090)
+--zabbix-server string   Zabbix server address (optional)
+--zabbix-host string     Zabbix hostname (optional)
 ```
 
-### Systemd Example
-
-```ini
-[Unit]
-Description=Injective Backup Service
-After=network.target
-
-[Service]
-Type=simple
-User=injectived
-WorkingDirectory=/home/injectived
-Environment="BINARY=injectived"
-Environment="HOME_DIR=/home/injectived/.injectived"
-Environment="BACKUP_DIR=/home/injectived/.injectived/backups"
-Environment="ZABBIX_PROXY=zabbix.example.com"
-Environment="HOST=injective-backup-01"
-ExecStart=/usr/local/bin/backup-service
-Restart=always
-RestartSec=10
-
-[Install]
-WantedBy=multi-user.target
+**Logging:**
+```bash
+--log-level string    Level: debug, info, warn, error (default: info)
+--log-format string   Format: json, console (default: json)
 ```
+
+### Environment Variables
+
+All flags map to environment variables (uppercase with underscores):
+
+| Flag | Environment Variable | Example |
+|------|---------------------|---------|
+| `--chain-id` | `CHAIN_ID` | `injective-1` |
+| `--binary` | `BINARY` | `injectived` |
+| `--home-dir` | `HOME_DIR` | `/data/.injectived` |
+| `--snapshot-interval` | `SNAPSHOT_INTERVAL` | `24h` |
+| `--backup-dir` | `BACKUP_DIR` | `/backups/injective-1` |
+| `--retention-count` | `RETENTION_COUNT` | `3` |
+| `--prune` | `PRUNE_BEFORE_BACKUP` | `true` |
+| `--rpc-endpoint` | `RPC_ENDPOINT` | `http://localhost:26657` |
+| `--sync-timeout` | `SYNC_TIMEOUT` | `24h` |
+| `--health-port` | `HEALTH_PORT` | `8080` |
+| `--metrics-port` | `METRICS_PORT` | `9090` |
+| `--log-level` | `LOG_LEVEL` | `info` |
+| `--log-format` | `LOG_FORMAT` | `json` |
+
+### Backup Directory Structure
+
+Snapshots are automatically organized by chain:
+
+```
+/data/.injectived/
+  └── backups/
+      └── injective-1/
+          ├── injective-1-12345-2024-01-15T10-00-00.tar.gz
+          └── injective-1-12346-2024-01-16T10-00-00.tar.gz
+
+/data/.osmosisd/
+  └── backups/
+      └── osmosis-1/
+          └── osmosis-1-98765-2024-01-15T10-00-00.tar.gz
+```
+
+This allows a single nginx instance to serve all chains from one directory structure.
 
 ## Monitoring
 
+### Health Endpoints
+
+**`GET /health`** - Simple health check
+```json
+{
+  "status": "healthy"
+}
+```
+
+**`GET /status`** - Detailed status
+```json
+{
+  "status": "healthy",
+  "chain_id": "injective-1",
+  "last_backup_time": "2024-01-15T10:30:00Z",
+  "node_running": false,
+  "creating_backup": false,
+  "next_backup_in": "20h15m30s",
+  "snapshot_interval": "24h"
+}
+```
+
 ### Prometheus Metrics
 
-The service exposes a Prometheus metrics endpoint at `http://localhost:9090/metrics` (configurable via `METRICS_PORT`).
-
-#### Available Metrics
-
-**Critical Metrics (for alerting):**
+Available at `http://localhost:9090/metrics`:
 
 | Metric | Type | Description |
 |--------|------|-------------|
-| `backup_last_success_timestamp` | Gauge | Unix timestamp of last successful backup |
-| `backup_last_failure_timestamp` | Gauge | Unix timestamp of last backup failure |
-| `backup_total_failures` | Counter | Total failed backups (labeled by reason) |
+| `snapshot_success_total` | Counter | Total successful snapshots |
+| `snapshot_error_total` | Counter | Total failed snapshots |
+| `snapshot_last_success_timestamp` | Gauge | Unix timestamp of last success |
+| `snapshot_duration_seconds` | Histogram | Time to create snapshot |
+| `snapshot_size_megabytes` | Gauge | Size of last snapshot (MB) |
+| `snapshot_service_health_status` | Gauge | Service health (1=healthy, 0=unhealthy) |
+| `snapshot_node_running` | Gauge | Node currently running (1=yes, 0=no) |
+| `snapshot_backup_creating` | Gauge | Backup being created (1=yes, 0=no) |
 
-**Backup Information:**
+### Zabbix Monitoring
 
-| Metric | Type | Description |
-|--------|------|-------------|
-| `backup_last_success_block_height` | Gauge | Block height of last successful backup |
-| `backup_last_size_bytes` | Gauge | Size of last backup file in bytes |
-| `backup_total_success` | Counter | Total number of successful backups |
+The included Zabbix template monitors:
 
-**Performance Metrics:**
+**✅ What it monitors:**
+- Snapshot creation success/failure
+- Time since last successful snapshot
+- Service health (separate from node health!)
+- Snapshot size trends
 
-| Metric | Type | Description |
-|--------|------|-------------|
-| `backup_duration_seconds` | Histogram | Total backup cycle duration |
-| `backup_node_sync_duration_seconds` | Histogram | Node sync duration |
-| `backup_prune_duration_seconds` | Histogram | Database pruning duration |
-| `backup_archive_duration_seconds` | Histogram | Archive creation duration |
+**🎯 Smart alerting:**
+- ✅ Alerts if no snapshot in 24-48 hours
+- ✅ Alerts if snapshot creation fails
+- ✅ Alerts if service becomes unhealthy
+- ❌ **Does NOT alert when node stops** (expected behavior!)
 
-**Storage Metrics:**
+**Key difference from normal node monitoring:**
+- Normal template: Alerts when node stops ❌
+- This template: Understands node stops for backups ✅
 
-| Metric | Type | Description |
-|--------|------|-------------|
-| `backup_disk_usage_bytes` | Gauge | Total disk usage of all backups |
-| `backup_count` | Gauge | Current number of backup files |
-| `backup_oldest_age_seconds` | Gauge | Age of oldest backup in seconds |
+## How It Works
 
-#### Failure Reasons
+### Normal Operation
 
-The `backup_total_failures` metric includes these reason labels:
-- `node_start_failed` - Failed to start the blockchain node
-- `sync_interrupted` - Node sync was interrupted (shutdown signal)
-- `archive_creation_failed` - Failed to create tar.gz archive
-
-### Zabbix Integration
-
-#### Option 1: Direct Metrics Scraping (Recommended)
-
-Use Zabbix's HTTP agent to scrape Prometheus metrics:
-
-**Item: Backup Failure Detection**
 ```
-Name: Backup Last Success Time
-Type: HTTP agent
-Key: backup.last_success
-URL: http://localhost:9090/metrics
-Request type: GET
-Preprocessing:
-  1. Prometheus pattern: backup_last_success_timestamp
-  2. JavaScript: return (Date.now()/1000 - value)
-Type of information: Numeric (float)
-Units: s
-Update interval: 1m
-
-Trigger:
-Expression: last(/host/backup.last_success) > 7200
-Severity: High
-Description: No successful backup in 2 hours
+[Service Running] ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━> Time
+    │
+    ├─> Start Node ━━━━━━━━━━━━━━━━━━━━━> Node Running
+    │
+    ├─> Wait for Sync (polling /status)
+    │
+    ├─> Stop Node ━━━━━━━━━━━━━━━━━━━━━> Node Stopped (EXPECTED!)
+    │
+    ├─> Prune Database (cosmprund)
+    │
+    ├─> Create Backup (tar.gz) ━━━━━━━> Backup Creating
+    │
+    ├─> Cleanup Old Backups
+    │
+    ├─> Update Metrics
+    │
+    └─> Wait {SNAPSHOT_INTERVAL} ━━━━━> Repeat
 ```
 
-**Item: Last Backup Block Height**
+### Health States
+
+| State | Node Running | Creating Backup | Health |
+|-------|--------------|-----------------|--------|
+| Syncing | ✅ Yes | ❌ No | ✅ Healthy |
+| Backing up | ❌ No | ✅ Yes | ✅ Healthy |
+| Waiting | ❌ No | ❌ No | ✅ Healthy |
+| **Failed** | ❌ No | ❌ No | ❌ **Unhealthy** |
+
+**Service is unhealthy if:**
+- Last snapshot failed
+- No snapshot in 2x interval (e.g., 48h if interval is 24h)
+
+**Service is healthy even when:**
+- Node is stopped (normal during backup)
+- Waiting between snapshots
+
+## Comparison: Bash vs Go Service
+
+| Aspect | Bash Script | This Service |
+|--------|-------------|--------------|
+| **Monitoring** | Zabbix sender only | Full Prometheus + Zabbix |
+| **Health Check** | None | HTTP endpoints |
+| **Error Handling** | Silenced (`\|\| true`) | Proper errors + metrics |
+| **Status Visibility** | None | Real-time status endpoint |
+| **Alerting** | Node stop = alert ❌ | Smart alerting ✅ |
+| **Metrics** | None | Size, duration, success rate |
+| **Logs** | Plain text | Structured JSON |
+| **Service Health** | Can't tell if crashed | Monitored continuously |
+
+## Multi-Chain Deployment
+
+### Architecture
+
+**One Docker image supports all chains:**
+- The Docker image contains binaries for Injective, Osmosis, Cosmos Hub, Juno, etc.
+- Each chain deployment is a separate job/instance
+- All share the same nginx web UI
+
+**Recommended setup (Nomad):**
 ```
-Name: Backup Block Height
-Type: HTTP agent
-Key: backup.block_height
-URL: http://localhost:9090/metrics
-Preprocessing: Prometheus pattern: backup_last_success_block_height
-Update interval: 5m
+Job: injective-snapshot → Uses injectived binary
+Job: osmosis-snapshot   → Uses osmosisd binary
+Job: nginx-snapshots    → Serves all chains via web UI
 ```
 
-**Item: Last Backup Size**
-```
-Name: Backup Size
-Type: HTTP agent
-Key: backup.size_bytes
-URL: http://localhost:9090/metrics
-Preprocessing: Prometheus pattern: backup_last_size_bytes
-Units: B
-Update interval: 5m
+### Example: Adding Multiple Chains
+
+**1. Deploy Injective:**
+```bash
+nomad job run injective-snapshot.nomad
 ```
 
-**Item: Total Disk Usage**
-```
-Name: Backup Disk Usage
-Type: HTTP agent
-Key: backup.disk_usage
-URL: http://localhost:9090/metrics
-Preprocessing: Prometheus pattern: backup_disk_usage_bytes
-Units: B
-Update interval: 5m
-
-Trigger:
-Expression: last(/host/backup.disk_usage) > 500G
-Severity: Warning
-Description: Backup directory exceeds 500GB
+**2. Deploy Osmosis:**
+```bash
+nomad job run osmosis-snapshot.nomad
 ```
 
-**Item: Backup Failure Count**
-```
-Name: Backup Failures
-Type: HTTP agent
-Key: backup.failures
-URL: http://localhost:9090/metrics
-Preprocessing:
-  Prometheus pattern: backup_total_failures
-  Change per second
-Update interval: 1m
-
-Trigger:
-Expression: last(/host/backup.failures) > 0
-Severity: High
-Description: Backup failures detected
+**3. Deploy Nginx (shared):**
+```bash
+nomad job run nginx-snapshots.nomad
 ```
 
-#### Option 2: Legacy Zabbix Sender
+Each chain writes to its own subdirectory automatically, and nginx serves them all from one beautiful landing page.
 
-The service also supports legacy `zabbix_sender` (if `ZABBIX_PROXY` and `HOST` are configured):
+### Directory Structure (Multi-Chain)
+
+```
+/shared/backups/
+  ├── injective-1/
+  │   ├── injective-1-12345-2024-01-15.tar.gz
+  │   └── injective-1-12346-2024-01-16.tar.gz
+  ├── osmosis-1/
+  │   ├── osmosis-1-98765-2024-01-15.tar.gz
+  │   └── osmosis-1-98766-2024-01-16.tar.gz
+  └── cosmoshub-4/
+      └── cosmoshub-4-45678-2024-01-15.tar.gz
+```
+
+The web UI at `http://your-host/` automatically discovers and displays all available chains!
+
+## Deployment Scenarios
+
+### Scenario 1: Nomad (Recommended)
+
+Use the included `snapshot.nomad` file:
+- Configs from Consul KV or flags
+- Automatic restart on failure
+- Service discovery
+- Health checks
+- Shared nginx for web UI
+
+## Troubleshooting
+
+### Service shows unhealthy
+
+**Check:**
+```bash
+curl http://localhost:8080/status
+```
+
+Look for `last_backup_error` field.
+
+**Common causes:**
+- Node won't sync (check RPC endpoint)
+- Disk space full (check backup directory)
+- cosmprund not installed
+- Permissions issues
+
+### No snapshots being created
+
+**Check logs:**
+```bash
+# Nomad
+nomad alloc logs <alloc-id>
+
+# Docker
+docker logs <container-id>
+
+# Systemd
+journalctl -u cosmos-snapshot -f
+```
+
+**Verify:**
+- Binary path correct (`which injectived`)
+- Home directory accessible
+- Backup directory writable
+
+### Snapshots created but Zabbix not updating
+
+**Verify Zabbix config:**
+```bash
+# Test zabbix_sender manually
+zabbix_sender -z <zabbix-server> -s <host> -k snapshot.injective-1.status -o 1
+```
+
+**Check:**
+- `ZABBIX_SERVER` and `ZABBIX_HOST` set correctly
+- zabbix_sender installed in container
+- Firewall allows connection to Zabbix server
+
+## Development
+
+### Build locally
 
 ```bash
-export ZABBIX_PROXY=zabbix.example.com
-export HOST=injective-backup-01
+go mod download
+go build -o snapshot-service .
 ```
 
-This sends a single item on success:
-- `backup.injectived.status = 1`
+### Run locally
 
-**Note:** Prometheus metrics are more comprehensive and recommended for production monitoring.
+**Using flags (recommended):**
+```bash
+./snapshot-service \
+  --chain-id test \
+  --binary echo \
+  --home-dir /tmp/test \
+  --snapshot-interval 5m \
+  --log-format console \
+  --log-level debug
+```
 
-### Example Zabbix Template
+**Using environment variables:**
+```bash
+export CHAIN_ID=test
+export BINARY=echo  # Use echo for testing without real node
+export HOME_DIR=/tmp/test
+export SNAPSHOT_INTERVAL=5m
+export LOG_FORMAT=console
 
-Create a Zabbix template with these items and triggers for complete monitoring:
+./snapshot-service
+```
 
-1. **Critical Alerts:**
-   - No backup success in 2+ hours
-   - Backup failure rate > 0
-   - Disk usage > threshold
+### Testing without real node
 
-2. **Performance Monitoring:**
-   - Backup cycle duration trends
-   - Node sync time trends
-   - Archive creation time trends
+Set `--binary echo` (or `BINARY=echo`) and use `/tmp/test` for testing the service workflow without a real blockchain node.
 
-3. **Storage Tracking:**
-   - Total backup disk usage
-   - Number of backups retained
-   - Age of oldest backup
-
-### Health Checks
-
-**Manual checks:**
+### Help Documentation
 
 ```bash
-# Check metrics endpoint
-curl http://localhost:9090/metrics | grep backup_
+# View all available flags
+./snapshot-service --help
 
-# View last backup info
-curl -s http://localhost:9090/metrics | grep backup_last_success
-
-# Check backup directory
-ls -lh /home/injectived/.injectived/backups/
-
-# Monitor logs
-docker logs -f <container-id>
+# Test help during development
+go run . --help
 ```
 
-**Automated health check script:**
+## Migration from Bash Script
+
+### Before (Bash)
 
 ```bash
 #!/bin/bash
-# Check if last backup was within 2 hours
-LAST_SUCCESS=$(curl -s http://localhost:9090/metrics | grep backup_last_success_timestamp | awk '{print $2}')
-NOW=$(date +%s)
-AGE=$((NOW - ${LAST_SUCCESS%.*}))
-
-if [ $AGE -gt 7200 ]; then
-  echo "CRITICAL: No backup in $((AGE/3600)) hours"
-  exit 2
-fi
-
-echo "OK: Last backup $((AGE/60)) minutes ago"
-exit 0
+while true; do
+    injectived start &
+    # wait for sync...
+    kill $PID
+    cosmprund prune /data
+    tar -czf backup.tar.gz /data
+    sleep 86400
+done
 ```
+
+### After (This Service)
+
+Just deploy and configure. Same workflow, but with:
+- ✅ Monitoring
+- ✅ Proper error handling
+- ✅ Health checks
+- ✅ Metrics
+- ✅ Smart Zabbix alerting
 
 ## License
 
 MIT
+
+## Support
+
+For issues or questions:
+- Check logs first
+- Review metrics/health endpoints
+- Verify configuration
+- Test with `LOG_LEVEL=debug`

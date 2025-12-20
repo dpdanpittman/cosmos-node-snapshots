@@ -1,0 +1,323 @@
+zabbix_export:
+  version: '7.0'
+  template_groups:
+    - uuid: 7df96b18c23049a980a9e2307226338a
+      name: Templates
+  templates:
+    - uuid: b2c3d4e5f6a74ab283d4e5f6a1b2c3d5
+      template: 'Cosmos Snapshot Service'
+      name: 'Cosmos Snapshot Service'
+      description: 'Monitoring template for Cosmos Snapshot Service - automated blockchain snapshot creation and management'
+      groups:
+        - name: Templates
+      items:
+        - uuid: c3d4e5f6a7b84ab283d4e5f6a1b2c3d6
+          name: 'Health Endpoint (Master)'
+          type: HTTP_AGENT
+          key: snapshot.health.master
+          delay: 60s
+          history: 1h
+          value_type: TEXT
+          trends: '0'
+          url: 'http://{HOST.IP}:{$HEALTH_PORT}/health'
+          tags:
+            - tag: component
+              value: master
+        - uuid: d4e5f6a7b8c94ab283d4e5f6a1b2c3d7
+          name: 'Prometheus Metrics (Master)'
+          type: HTTP_AGENT
+          key: snapshot.metrics.master
+          delay: 60s
+          history: 1h
+          value_type: TEXT
+          trends: '0'
+          url: 'http://{HOST.IP}:{$METRICS_PORT}/metrics'
+          tags:
+            - tag: component
+              value: master
+        - uuid: e5f6a7b8c9d04ab283d4e5f6a1b2c3d8
+          name: 'Chain ID'
+          type: DEPENDENT
+          key: snapshot.chain.id
+          delay: '0'
+          history: 30d
+          value_type: CHAR
+          trends: '0'
+          preprocessing:
+            - type: JSONPATH
+              parameters:
+                - $.chain_id
+          master_item:
+            key: snapshot.health.master
+          tags:
+            - tag: component
+              value: identity
+        - uuid: f6a7b8c9d0e14ab283d4e5f6a1b2c3d9
+          name: 'Health Status (JSON)'
+          type: DEPENDENT
+          key: snapshot.health.status
+          delay: '0'
+          history: 30d
+          value_type: CHAR
+          trends: '0'
+          preprocessing:
+            - type: JSONPATH
+              parameters:
+                - $.status
+          master_item:
+            key: snapshot.health.master
+          tags:
+            - tag: component
+              value: health
+        - uuid: a7b8c9d0e1f24ab283d4e5f6a1b2c3da
+          name: 'Service Health Status (Prometheus)'
+          type: DEPENDENT
+          key: snapshot.health.prometheus
+          delay: '0'
+          history: 30d
+          value_type: FLOAT
+          preprocessing:
+            - type: PROMETHEUS_PATTERN
+              parameters:
+                - 'snapshot_service_health_status{chain_id=".*"}'
+                - value
+                - ''
+          master_item:
+            key: snapshot.metrics.master
+          tags:
+            - tag: component
+              value: health
+          triggers:
+            - uuid: b8c9d0e1f2a34ab283d4e5f6a1b2c3db
+              expression: 'last(/Cosmos Snapshot Service/snapshot.health.prometheus)=0'
+              name: 'Snapshot Service: Service is UNHEALTHY'
+              priority: HIGH
+              description: 'The snapshot service health check is reporting unhealthy status. Check node status and recent backup errors.'
+              manual_close: 'YES'
+        - uuid: c9d0e1f2a3b44ab283d4e5f6a1b2c3dc
+          name: 'Node Running'
+          type: DEPENDENT
+          key: snapshot.node.running
+          delay: '0'
+          history: 30d
+          value_type: FLOAT
+          preprocessing:
+            - type: PROMETHEUS_PATTERN
+              parameters:
+                - 'snapshot_node_running{chain_id=".*"}'
+                - value
+                - ''
+          master_item:
+            key: snapshot.metrics.master
+          tags:
+            - tag: component
+              value: node
+        - uuid: d0e1f2a3b4c54ab283d4e5f6a1b2c3dd
+          name: 'Backup Creating'
+          type: DEPENDENT
+          key: snapshot.backup.creating
+          delay: '0'
+          history: 30d
+          value_type: FLOAT
+          preprocessing:
+            - type: PROMETHEUS_PATTERN
+              parameters:
+                - 'snapshot_backup_creating{chain_id=".*"}'
+                - value
+                - ''
+          master_item:
+            key: snapshot.metrics.master
+          tags:
+            - tag: component
+              value: backup
+        - uuid: e1f2a3b4c5d64ab283d4e5f6a1b2c3de
+          name: 'Snapshots Success Total'
+          type: DEPENDENT
+          key: snapshot.success.total
+          delay: '0'
+          history: 30d
+          value_type: FLOAT
+          preprocessing:
+            - type: PROMETHEUS_PATTERN
+              parameters:
+                - 'snapshot_success_total{chain_id=".*"}'
+                - value
+                - ''
+          master_item:
+            key: snapshot.metrics.master
+          tags:
+            - tag: component
+              value: snapshots
+        - uuid: f2a3b4c5d6e74ab283d4e5f6a1b2c3df
+          name: 'Snapshots Error Total'
+          type: DEPENDENT
+          key: snapshot.error.total
+          delay: '0'
+          history: 30d
+          value_type: FLOAT
+          preprocessing:
+            - type: PROMETHEUS_PATTERN
+              parameters:
+                - 'snapshot_error_total{chain_id=".*",error_type=".*"}'
+                - value
+                - ''
+          master_item:
+            key: snapshot.metrics.master
+          tags:
+            - tag: component
+              value: errors
+          triggers:
+            - uuid: a3b4c5d6e7f84ab283d4e5f6a1b2c3e0
+              expression: 'change(/Cosmos Snapshot Service/snapshot.error.total)>0'
+              name: 'Snapshot Service: Snapshot creation failed'
+              priority: HIGH
+              description: 'A snapshot creation attempt has failed. Check service logs for details.'
+              manual_close: 'YES'
+        - uuid: b4c5d6e7f8a94ab283d4e5f6a1b2c3e1
+          name: 'Last Successful Snapshot Timestamp'
+          type: DEPENDENT
+          key: snapshot.last.success.timestamp
+          delay: '0'
+          history: 30d
+          value_type: FLOAT
+          units: unixtime
+          preprocessing:
+            - type: PROMETHEUS_PATTERN
+              parameters:
+                - 'snapshot_last_success_timestamp{chain_id=".*"}'
+                - value
+                - ''
+          master_item:
+            key: snapshot.metrics.master
+          tags:
+            - tag: component
+              value: snapshots
+          triggers:
+            - uuid: c5d6e7f8a9b04ab283d4e5f6a1b2c3e2
+              expression: 'now()-last(/Cosmos Snapshot Service/snapshot.last.success.timestamp)>{$SNAPSHOT_MAX_AGE}'
+              name: 'Snapshot Service: No successful snapshot in {$SNAPSHOT_MAX_AGE} seconds'
+              priority: AVERAGE
+              description: 'The snapshot service has not created a successful snapshot recently. The sync process may be stalled.'
+              manual_close: 'YES'
+        - uuid: d6e7f8a9b0c14ab283d4e5f6a1b2c3e3
+          name: 'Last Snapshot Size (MB)'
+          type: DEPENDENT
+          key: snapshot.size.megabytes
+          delay: '0'
+          history: 30d
+          value_type: FLOAT
+          units: MB
+          preprocessing:
+            - type: PROMETHEUS_PATTERN
+              parameters:
+                - 'snapshot_size_megabytes{chain_id=".*"}'
+                - value
+                - ''
+          master_item:
+            key: snapshot.metrics.master
+          tags:
+            - tag: component
+              value: snapshots
+        - uuid: e7f8a9b0c1d24ab283d4e5f6a1b2c3e4
+          name: 'Snapshot Duration Count'
+          type: DEPENDENT
+          key: snapshot.duration.count
+          delay: '0'
+          history: 30d
+          value_type: FLOAT
+          preprocessing:
+            - type: PROMETHEUS_PATTERN
+              parameters:
+                - 'snapshot_duration_seconds_count{chain_id=".*"}'
+                - value
+                - ''
+          master_item:
+            key: snapshot.metrics.master
+          tags:
+            - tag: component
+              value: performance
+        - uuid: f8a9b0c1d2e34ab283d4e5f6a1b2c3e5
+          name: 'Snapshot Duration Sum (seconds)'
+          type: DEPENDENT
+          key: snapshot.duration.sum
+          delay: '0'
+          history: 30d
+          value_type: FLOAT
+          units: s
+          preprocessing:
+            - type: PROMETHEUS_PATTERN
+              parameters:
+                - 'snapshot_duration_seconds_sum{chain_id=".*"}'
+                - value
+                - ''
+          master_item:
+            key: snapshot.metrics.master
+          tags:
+            - tag: component
+              value: performance
+        - uuid: b0c1d2e3f4a54ab283d4e5f6a1b2c3e7
+          name: 'Process CPU Usage'
+          type: DEPENDENT
+          key: snapshot.process.cpu.total
+          delay: '0'
+          history: 7d
+          value_type: FLOAT
+          units: s
+          preprocessing:
+            - type: PROMETHEUS_PATTERN
+              parameters:
+                - process_cpu_seconds_total
+                - value
+                - ''
+          master_item:
+            key: snapshot.metrics.master
+          tags:
+            - tag: component
+              value: system
+        - uuid: c1d2e3f4a5b64ab283d4e5f6a1b2c3e8
+          name: 'Process Memory Usage'
+          type: DEPENDENT
+          key: snapshot.process.memory
+          delay: '0'
+          history: 7d
+          value_type: FLOAT
+          units: B
+          preprocessing:
+            - type: PROMETHEUS_PATTERN
+              parameters:
+                - process_resident_memory_bytes
+                - value
+                - ''
+          master_item:
+            key: snapshot.metrics.master
+          tags:
+            - tag: component
+              value: system
+        - uuid: d2e3f4a5b6c74ab283d4e5f6a1b2c3e9
+          name: 'Go Goroutines'
+          type: DEPENDENT
+          key: snapshot.go.goroutines
+          delay: '0'
+          history: 7d
+          value_type: FLOAT
+          preprocessing:
+            - type: PROMETHEUS_PATTERN
+              parameters:
+                - go_goroutines
+                - value
+                - ''
+          master_item:
+            key: snapshot.metrics.master
+          tags:
+            - tag: component
+              value: system
+      macros:
+        - macro: '{$HEALTH_PORT}'
+          value: '27780'
+          description: 'HTTP health check port'
+        - macro: '{$METRICS_PORT}'
+          value: '27779'
+          description: 'Prometheus metrics port'
+        - macro: '{$SNAPSHOT_MAX_AGE}'
+          value: '172800'
+          description: 'Maximum age of last successful snapshot in seconds (default: 48 hours)'

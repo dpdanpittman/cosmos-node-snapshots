@@ -1,0 +1,47 @@
+# Git files
+.git
+.gitignore
+
+# Build artifacts
+bin/
+*.exe
+*.exe~
+*.dll
+*.so
+*.dylib
+*.test
+*.out
+
+# IDE
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Documentation
+README.md
+SETUP_GUIDE.md
+*.md
+
+# CI/CD
+.github/
+.gitlab-ci.yml
+
+# Nomad/deployment files
+*.nomad.hcl
+*.hcl
+
+# Zabbix templates
+*.yaml
+
+# Makefile
+Makefile
+
+# Misc
+tmp/
+temp/

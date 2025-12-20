@@ -3,443 +3,207 @@ package main
 import (
 	"context"
 	"fmt"
-	"net/http"
 	"os"
-	"os/exec"
 	"os/signal"
-	"path/filepath"
-	"sort"
-	"strconv"
-	"strings"
 	"syscall"
 	"time"
 
-	"github.com/prometheus/client_golang/prometheus/promhttp"
-	"github.com/tidwall/gjson"
+	"go.uber.org/zap"
+	"go.uber.org/zap/zapcore"
 )
 
-const (
-	asciiArt = `
+const banner = `
   ____             _                  _   _           _         _____                 _
  |  _ \           | |                | \ | |         | |       / ____|               (_)
  | |_) | __ _  ___| | ___   _ _ __   |  \| | ___   __| | ___  | (___   ___ _ ____   ___  ___ ___
- |  _ < / _` + "`" + ` / __| |/ / | | | '_ \  | . ` + "`" + ` |/ _ \ / _` + "`" + ` |/ _ \  \___ \ / _ \ '__\ \ / / |/ __/ _ \
+ |  _ < / _` +
+	` / __| |/ / | | | '_ \  | . ` + "`" + ` |/ _ \ / _` + "`" + ` |/ _ \  \___ \ / _ \ '__\ \ / / |/ __/ _ \
  | |_) | (_| | (__|   <| |_| | |_) | | |\  | (_) | (_| |  __/  ____) |  __/ |   \ V /| | (_|  __/
  |____/ \__,_|\___|_|\_\\__,_| .__/  |_| \_|\___/ \__,_|\___| |_____/ \___|_|    \_/ |_|\___\___|
                              | |
                              |_|
 `
-)
-
-// Config holds all environment-based configuration
-type Config struct {
-	Binary       string // injectived, gaiad, etc.
-	HomeDir      string // /home/injectived/.injectived
-	BackupDir    string // /home/injectived/.injectived/backups
-	StatusURL    string // http://localhost:26657/status
-	PollInterval time.Duration
-	ZabbixProxy  string
-	Host         string
-	KeepBackups  int // Number of backups to keep
-	MetricsPort  int // Port for Prometheus metrics endpoint
-}
 
 func main() {
-	fmt.Print(asciiArt)
+	// Handle --help flag
+	if len(os.Args) > 1 && (os.Args[1] == "--help" || os.Args[1] == "-h" || os.Args[1] == "help") {
+		showHelp()
+		os.Exit(0)
+	}
 
-	// Load configuration from environment
-	cfg := loadConfig()
+	fmt.Println(banner)
 
-	// Setup signal handling
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-
-	sigCh := make(chan os.Signal, 1)
-	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
-	go func() {
-		<-sigCh
-		logInfo("Received shutdown signal, exiting gracefully...")
-		cancel()
-	}()
-
-	// Create backup directory
-	if err := os.MkdirAll(cfg.BackupDir, 0755); err != nil {
-		logError(fmt.Sprintf("Failed to create backup directory: %v", err))
+	// Load configuration
+	config, err := LoadConfig()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "Failed to load configuration: %v\n", err)
 		os.Exit(1)
 	}
 
-	// Start metrics server
-	go startMetricsServer(cfg.MetricsPort)
-	logInfo(fmt.Sprintf("Metrics server started on :%d/metrics", cfg.MetricsPort))
+	// Setup logger
+	logger := setupLogger(config.LogLevel, config.LogFormat)
+	defer logger.Sync()
 
-	// Main backup loop
-	runBackupLoop(ctx, cfg)
+	logger.Info("Starting Cosmos Snapshot Service",
+		zap.String("chain_id", config.ChainID),
+		zap.String("binary", config.Binary),
+		zap.String("home_dir", config.HomeDir),
+		zap.Duration("snapshot_interval", config.SnapshotInterval),
+	)
 
-	logInfo("Shutdown complete")
-}
-
-// loadConfig reads configuration from environment variables
-func loadConfig() Config {
-	return Config{
-		Binary:       getEnv("BINARY", "injectived"),
-		HomeDir:      getEnv("HOME_DIR", "/home/injectived/.injectived"),
-		BackupDir:    getEnv("BACKUP_DIR", "/home/injectived/.injectived/backups"),
-		StatusURL:    getEnv("STATUS_URL", "http://localhost:26657/status"),
-		PollInterval: getDuration("POLL_INTERVAL", 5*time.Second),
-		ZabbixProxy:  getEnv("ZABBIX_PROXY", ""),
-		Host:         getEnv("HOST", ""),
-		KeepBackups:  getInt("KEEP_BACKUPS", 2),
-		MetricsPort:  getInt("METRICS_PORT", 9090),
-	}
-}
-
-// startMetricsServer starts the HTTP server for Prometheus metrics
-func startMetricsServer(port int) {
-	http.Handle("/metrics", promhttp.Handler())
-	addr := fmt.Sprintf(":%d", port)
-	if err := http.ListenAndServe(addr, nil); err != nil {
-		logError(fmt.Sprintf("Metrics server failed: %v", err))
-	}
-}
-
-// runBackupLoop executes the backup cycle in an infinite loop
-func runBackupLoop(ctx context.Context, cfg Config) {
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		default:
-			runBackupCycle(ctx, cfg)
-		}
-	}
-}
-
-// runBackupCycle performs one complete backup cycle
-func runBackupCycle(ctx context.Context, cfg Config) {
-	cycleStart := time.Now()
-
-	// Step 1: Start the node
-	logInfo("Starting backup node...")
-	cmd, err := startNode(ctx, cfg)
+	// Create snapshot service
+	service, err := NewSnapshotService(config, logger)
 	if err != nil {
-		logError(fmt.Sprintf("Failed to start node: %v", err))
-		RecordFailure("node_start_failed")
-		return
+		logger.Fatal("Failed to create snapshot service", zap.Error(err))
 	}
 
-	// Step 2: Wait for node to catch up
-	logInfo("Waiting for node to finish catching up...")
-	syncStart := time.Now()
-	if !waitForSync(ctx, cfg) {
-		logWarn("Node sync check interrupted")
-		stopNode(cmd)
-		RecordFailure("sync_interrupted")
-		return
-	}
-	NodeSyncDuration.Observe(time.Since(syncStart).Seconds())
+	// Create context with cancellation
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
 
-	logInfo("Node has finished catching up")
-	time.Sleep(10 * time.Second)
+	// Handle shutdown signals
+	sigChan := make(chan os.Signal, 1)
+	signal.Notify(sigChan, syscall.SIGINT, syscall.SIGTERM)
 
-	// Step 3: Get block info for backup filename
-	blockHeight, blockTime := getBlockInfo(cfg)
-	blockHeightInt, _ := strconv.ParseInt(blockHeight, 10, 64)
-
-	// Step 4: Stop the node
-	logInfo("Stopping backup node...")
-	stopNode(cmd)
-	logInfo("Backup node stopped")
-
-	// Step 5: Prune the database
-	logInfo("Pruning database...")
-	pruneStart := time.Now()
-	pruneDatabase(cfg)
-	PruneDuration.Observe(time.Since(pruneStart).Seconds())
-
-	// Step 6: Create backup
-	logInfo("Creating backup archive...")
-	archiveStart := time.Now()
-	backupFile, backupSize := createBackup(cfg, blockHeight, blockTime)
-	if backupFile == "" {
-		logError("Backup creation failed")
-		RecordFailure("archive_creation_failed")
-		return
-	}
-	ArchiveCreationDuration.Observe(time.Since(archiveStart).Seconds())
-
-	// Step 7: Cleanup old backups and update disk metrics
-	logInfo("Cleaning up old backups...")
-	cleanupOldBackups(cfg)
-	updateDiskMetrics(cfg)
-
-	// Step 8: Notify Zabbix
-	notifyZabbix(cfg)
-
-	// Record success metrics
-	BackupDuration.Observe(time.Since(cycleStart).Seconds())
-	RecordSuccess(blockHeightInt, backupSize)
-
-	logInfo(fmt.Sprintf("Backup cycle completed: %s", backupFile))
-}
-
-// startNode starts the blockchain node process
-func startNode(ctx context.Context, cfg Config) (*exec.Cmd, error) {
-	cmd := exec.CommandContext(ctx, cfg.Binary, "start", "--home", cfg.HomeDir)
-	cmd.Stdout = nil // Suppress stdout
-	cmd.Stderr = nil // Suppress stderr
-
-	if err := cmd.Start(); err != nil {
-		return nil, err
-	}
-
-	return cmd, nil
-}
-
-// waitForSync polls the node status until catching_up is false
-func waitForSync(ctx context.Context, cfg Config) bool {
-	ticker := time.NewTicker(cfg.PollInterval)
-	defer ticker.Stop()
-
-	for {
-		select {
-		case <-ctx.Done():
-			return false
-		case <-ticker.C:
-			// Try to fetch status
-			cmd := exec.Command("curl", "-s", "-m", "5", cfg.StatusURL)
-			output, err := cmd.Output()
-			if err != nil {
-				continue // Ignore errors, keep polling
-			}
-
-			// Parse catching_up field
-			catchingUp := gjson.GetBytes(output, "result.sync_info.catching_up")
-			if catchingUp.Exists() && catchingUp.String() == "false" {
-				return true
-			}
-		}
-	}
-}
-
-// getBlockInfo retrieves the current block height and time
-func getBlockInfo(cfg Config) (string, string) {
-	cmd := exec.Command("curl", "-s", cfg.StatusURL)
-	output, err := cmd.Output()
-	if err != nil {
-		return "unknown", "unknown"
-	}
-
-	height := gjson.GetBytes(output, "result.sync_info.latest_block_height").String()
-	blockTime := gjson.GetBytes(output, "result.sync_info.latest_block_time").String()
-
-	return height, blockTime
-}
-
-// stopNode gracefully terminates the node process
-func stopNode(cmd *exec.Cmd) {
-	if cmd == nil || cmd.Process == nil {
-		return
-	}
-
-	// Send SIGTERM
-	cmd.Process.Signal(syscall.SIGTERM)
-
-	// Wait for process to exit (with timeout)
-	done := make(chan error, 1)
+	// Start health/metrics server
 	go func() {
-		done <- cmd.Wait()
+		if err := service.StartHealthServer(); err != nil {
+			logger.Error("Health server failed", zap.Error(err))
+		}
 	}()
 
+	// Give health server time to start
+	time.Sleep(100 * time.Millisecond)
+	logger.Info("Health and metrics servers started",
+		zap.String("health_port", config.HealthPort),
+		zap.String("metrics_port", config.MetricsPort),
+	)
+
+	// Start snapshot loop in background
+	errChan := make(chan error, 1)
+	go func() {
+		errChan <- service.Run(ctx)
+	}()
+
+	// Wait for shutdown signal or error
 	select {
-	case <-done:
-		// Process exited
-	case <-time.After(30 * time.Second):
-		// Force kill if not stopped after 30s
-		cmd.Process.Kill()
-		<-done
+	case <-sigChan:
+		logger.Info("Received shutdown signal, stopping gracefully...")
+		cancel()
+		// Give service time to cleanup
+		time.Sleep(2 * time.Second)
+	case err := <-errChan:
+		if err != nil {
+			logger.Error("Snapshot service failed", zap.Error(err))
+			os.Exit(1)
+		}
 	}
+
+	logger.Info("Snapshot service stopped")
 }
 
-// pruneDatabase runs cosmprund to prune the database
-func pruneDatabase(cfg Config) {
-	dataDir := filepath.Join(cfg.HomeDir, "data")
-	cmd := exec.Command("cosmprund", "prune", dataDir)
-	if err := cmd.Run(); err != nil {
-		logWarn(fmt.Sprintf("Pruning failed (non-critical): %v", err))
-	}
-}
+func setupLogger(level, format string) *zap.Logger {
+	var config zap.Config
 
-// createBackup creates a tar.gz archive of data and wasm directories
-// Returns filename and file size in bytes
-func createBackup(cfg Config, blockHeight, blockTime string) (string, int64) {
-	// Sanitize blockTime for filename (remove colons, etc.)
-	sanitized := strings.ReplaceAll(blockTime, ":", "-")
-	sanitized = strings.ReplaceAll(sanitized, ".", "-")
-
-	filename := fmt.Sprintf("%s-%s-%s.tar.gz", cfg.Binary, blockHeight, sanitized)
-	backupPath := filepath.Join(cfg.BackupDir, filename)
-
-	// Create tar archive
-	cmd := exec.Command("tar", "-czvf", backupPath,
-		"-C", cfg.HomeDir,
-		"data", "wasm")
-
-	if err := cmd.Run(); err != nil {
-		logError(fmt.Sprintf("Backup creation failed: %v", err))
-		return "", 0
+	if format == "json" {
+		config = zap.NewProductionConfig()
+	} else {
+		config = zap.NewDevelopmentConfig()
+		config.EncoderConfig.EncodeLevel = zapcore.CapitalColorLevelEncoder
 	}
 
-	// Get file size
-	fileInfo, err := os.Stat(backupPath)
+	// Parse log level
+	var zapLevel zapcore.Level
+	switch level {
+	case "debug":
+		zapLevel = zapcore.DebugLevel
+	case "info":
+		zapLevel = zapcore.InfoLevel
+	case "warn":
+		zapLevel = zapcore.WarnLevel
+	case "error":
+		zapLevel = zapcore.ErrorLevel
+	default:
+		zapLevel = zapcore.InfoLevel
+	}
+	config.Level = zap.NewAtomicLevelAt(zapLevel)
+
+	logger, err := config.Build()
 	if err != nil {
-		logWarn(fmt.Sprintf("Failed to get backup file size: %v", err))
-		return filename, 0
+		panic(fmt.Sprintf("Failed to build logger: %v", err))
 	}
 
-	return filename, fileInfo.Size()
+	return logger
 }
 
-// cleanupOldBackups keeps only the N newest backup files
-func cleanupOldBackups(cfg Config) {
-	files, err := os.ReadDir(cfg.BackupDir)
-	if err != nil {
-		logError(fmt.Sprintf("Failed to read backup directory: %v", err))
-		return
-	}
-
-	// Filter tar.gz files and sort by modification time
-	type fileInfo struct {
-		name    string
-		modTime time.Time
-	}
-
-	var backups []fileInfo
-	for _, f := range files {
-		if !f.IsDir() && strings.HasSuffix(f.Name(), ".tar.gz") {
-			info, err := f.Info()
-			if err != nil {
-				continue
-			}
-			backups = append(backups, fileInfo{
-				name:    f.Name(),
-				modTime: info.ModTime(),
-			})
-		}
-	}
-
-	// Sort by modification time (newest first)
-	sort.Slice(backups, func(i, j int) bool {
-		return backups[i].modTime.After(backups[j].modTime)
-	})
-
-	// Delete old backups (keep only N newest)
-	for i := cfg.KeepBackups; i < len(backups); i++ {
-		path := filepath.Join(cfg.BackupDir, backups[i].name)
-		if err := os.Remove(path); err != nil {
-			logWarn(fmt.Sprintf("Failed to remove old backup %s: %v", backups[i].name, err))
-		} else {
-			logInfo(fmt.Sprintf("Removed old backup: %s", backups[i].name))
-		}
-	}
-}
-
-// updateDiskMetrics calculates and updates disk usage metrics
-func updateDiskMetrics(cfg Config) {
-	files, err := os.ReadDir(cfg.BackupDir)
-	if err != nil {
-		logWarn(fmt.Sprintf("Failed to read backup directory for metrics: %v", err))
-		return
-	}
-
-	var totalSize int64
-	var oldestTime time.Time
-	count := 0
-
-	for _, f := range files {
-		if !f.IsDir() && strings.HasSuffix(f.Name(), ".tar.gz") {
-			info, err := f.Info()
-			if err != nil {
-				continue
-			}
-
-			count++
-			totalSize += info.Size()
-
-			if oldestTime.IsZero() || info.ModTime().Before(oldestTime) {
-				oldestTime = info.ModTime()
-			}
-		}
-	}
-
-	// Update metrics
-	TotalBackupDiskUsage.Set(float64(totalSize))
-	BackupCount.Set(float64(count))
-
-	if !oldestTime.IsZero() {
-		ageSeconds := time.Since(oldestTime).Seconds()
-		OldestBackupAge.Set(ageSeconds)
-	}
-}
-
-// notifyZabbix sends a notification to Zabbix
-func notifyZabbix(cfg Config) {
-	if cfg.ZabbixProxy == "" || cfg.Host == "" {
-		return // Skip if not configured
-	}
-
-	key := fmt.Sprintf("backup.%s.status", cfg.Binary)
-	cmd := exec.Command("zabbix_sender",
-		"-z", cfg.ZabbixProxy,
-		"-s", cfg.Host,
-		"-k", key,
-		"-o", "1")
-
-	if err := cmd.Run(); err != nil {
-		logWarn(fmt.Sprintf("Zabbix notification failed (non-critical): %v", err))
-	}
-}
-
-// Logging functions
-func logInfo(msg string) {
-	log("INFO", msg)
-}
-
-func logWarn(msg string) {
-	log("WARN", msg)
-}
-
-func logError(msg string) {
-	log("ERROR", msg)
-}
-
-func log(level, msg string) {
-	timestamp := time.Now().UTC().Format("2006-01-02T15:04:05Z")
-	fmt.Printf("[%s] [%s] %s\n", timestamp, level, msg)
-}
-
-// Helper functions for environment variables
-func getEnv(key, defaultVal string) string {
-	if val := os.Getenv(key); val != "" {
-		return val
-	}
-	return defaultVal
-}
-
-func getDuration(key string, defaultVal time.Duration) time.Duration {
-	if val := os.Getenv(key); val != "" {
-		if d, err := time.ParseDuration(val); err == nil {
-			return d
-		}
-	}
-	return defaultVal
-}
-
-func getInt(key string, defaultVal int) int {
-	if val := os.Getenv(key); val != "" {
-		var i int
-		if _, err := fmt.Sscanf(val, "%d", &i); err == nil {
-			return i
-		}
-	}
-	return defaultVal
+func showHelp() {
+	fmt.Println(banner)
+	fmt.Println("Cosmos Snapshot Service")
+	fmt.Println("Automated snapshot creation for Cosmos SDK blockchain nodes")
+	fmt.Println()
+	fmt.Println("USAGE:")
+	fmt.Println("  snapshot-service [flags]")
+	fmt.Println()
+	fmt.Println("FLAGS:")
+	fmt.Println()
+	fmt.Println("  Required:")
+	fmt.Println("    --chain-id string        Chain identifier (e.g., injective-1)")
+	fmt.Println("    --binary string          Chain binary name (e.g., injectived)")
+	fmt.Println("    --home-dir string        Chain home directory (e.g., /home/injectived/.injectived)")
+	fmt.Println()
+	fmt.Println("  Snapshot Configuration:")
+	fmt.Println("    --snapshot-interval duration   How often to create snapshots (default: 24h)")
+	fmt.Println("    --backup-dir string           Where to store snapshots (default: {HOME_DIR}/backups/{CHAIN_ID})")
+	fmt.Println("    --retention-count int         Number of snapshots to keep (default: 2)")
+	fmt.Println("    --prune                       Run cosmprund before backup (default: true)")
+	fmt.Println()
+	fmt.Println("  Node Configuration:")
+	fmt.Println("    --rpc-endpoint string    Node RPC endpoint (default: http://localhost:26657)")
+	fmt.Println("    --sync-timeout duration  Max time to wait for sync (default: 24h)")
+	fmt.Println()
+	fmt.Println("  Monitoring:")
+	fmt.Println("    --health-port string     Health check port (default: 8080)")
+	fmt.Println("    --metrics-port string    Prometheus metrics port (default: 9090)")
+	fmt.Println("    --zabbix-server string   Zabbix server/proxy address (optional)")
+	fmt.Println("    --zabbix-host string     Host name in Zabbix (optional)")
+	fmt.Println()
+	fmt.Println("  Logging:")
+	fmt.Println("    --log-level string       Logging level: debug, info, warn, error (default: info)")
+	fmt.Println("    --log-format string      Log format: json, console (default: json)")
+	fmt.Println()
+	fmt.Println("  Help:")
+	fmt.Println("    --help, -h               Show this help message")
+	fmt.Println()
+	fmt.Println("ENVIRONMENT VARIABLES:")
+	fmt.Println("  All flags can also be set via environment variables (uppercase, with underscores).")
+	fmt.Println("  Flags take precedence over environment variables.")
+	fmt.Println()
+	fmt.Println("  Examples:")
+	fmt.Println("    --chain-id      → CHAIN_ID")
+	fmt.Println("    --home-dir      → HOME_DIR")
+	fmt.Println("    --snapshot-interval → SNAPSHOT_INTERVAL")
+	fmt.Println()
+	fmt.Println("ENDPOINTS:")
+	fmt.Println("  Health:   http://localhost:{HEALTH_PORT}/health")
+	fmt.Println("  Status:   http://localhost:{HEALTH_PORT}/status")
+	fmt.Println("  Metrics:  http://localhost:{METRICS_PORT}/metrics")
+	fmt.Println()
+	fmt.Println("EXAMPLES:")
+	fmt.Println()
+	fmt.Println("  # Using flags")
+	fmt.Println("  snapshot-service \\")
+	fmt.Println("    --chain-id injective-1 \\")
+	fmt.Println("    --binary injectived \\")
+	fmt.Println("    --home-dir /home/injectived/.injectived")
+	fmt.Println()
+	fmt.Println("  # Using environment variables")
+	fmt.Println("  export CHAIN_ID=injective-1")
+	fmt.Println("  export BINARY=injectived")
+	fmt.Println("  export HOME_DIR=/home/injectived/.injectived")
+	fmt.Println("  snapshot-service")
+	fmt.Println()
+	fmt.Println("  # Mix of both (flags override env vars)")
+	fmt.Println("  export CHAIN_ID=injective-1")
+	fmt.Println("  snapshot-service --binary injectived --home-dir /data")
+	fmt.Println()
 }

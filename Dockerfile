@@ -1,68 +1,87 @@
-# Build stage
-FROM golang:1.22-alpine AS builder
+# ------------------------------------------------------------------
+# 1. Build stage – compile the Go binary
+# ------------------------------------------------------------------
+FROM golang:1.22-bookworm AS build
 
+# Make a dedicated build directory (keeps the image tidy)
 WORKDIR /build
 
-# Install build dependencies
-RUN apk add --no-cache git
+# Copy the rest of the code
+COPY . .
 
-# Copy go mod files
-COPY go.mod go.sum* ./
-RUN go mod download
-
-# Copy source code
-COPY main.go metrics.go ./
+# Download dependencies and tidy
+RUN go mod download && go mod tidy
 
 # Build the binary
-RUN CGO_ENABLED=0 GOOS=linux go build -a -installsuffix cgo \
-    -ldflags '-extldflags "-static"' \
-    -o backup-service .
+RUN mkdir -p bin && go build -o bin/snapshot-service .
 
-# Runtime stage
-FROM alpine:latest
+# ------------------------------------------------------------------
+# 2. Build cosmprund
+# ------------------------------------------------------------------
+FROM golang:1.22-bookworm AS build-cosmprund
+
+WORKDIR /build
+RUN git clone https://github.com/binaryholdings/cosmprund.git \
+    && cd cosmprund \
+    && make build
+
+# ------------------------------------------------------------------
+# 3. Build Injective binary
+# ------------------------------------------------------------------
+FROM golang:1.23-bookworm AS build-injective
+
+ARG INJECTIVE_TAG=v1.17.2
+
+WORKDIR /root
+RUN git clone -b $INJECTIVE_TAG https://github.com/OpenDeFiFoundation/injective-core.git
+RUN cd injective-core && LEDGER_ENABLED=false make install
+RUN cp $(find /go -name libwasmvm.x86_64.so) /root
+
+# ------------------------------------------------------------------
+# 4. Runtime stage – minimal image with required tools
+# ------------------------------------------------------------------
+FROM debian:bookworm-slim
 
 # Install runtime dependencies
-RUN apk add --no-cache \
-    curl \
-    tar \
-    gzip \
-    ca-certificates \
-    zabbix-utils
+RUN apt-get update && \
+    apt-get install -y --no-install-recommends \
+        ca-certificates \
+        curl \
+        jq \
+        tar \
+        gzip \
+        unzip \
+        zabbix-sender \
+        wget \
+    && rm -rf /var/lib/apt/lists/*
 
-# Install cosmprund (if available in a repo, otherwise you'll need to COPY it)
-# For now, assuming it's copied or installed separately
-# COPY --from=builder /path/to/cosmprund /usr/local/bin/cosmprund
+# Copy cosmprund from build stage
+COPY --from=build-cosmprund /build/cosmprund/build/cosmprund /usr/local/bin/cosmprund
+RUN chmod +x /usr/local/bin/cosmprund && cosmprund --help
 
-# Install injectived (copy from another image or build separately)
-# COPY --from=injective-builder /usr/local/bin/injectived /usr/local/bin/injectived
+# ------------------------------------------------------------------
+# Install Other Chain Binaries
+# ------------------------------------------------------------------
+# Add more chain build stages as needed
 
-# Create user and directories
-RUN adduser -D -u 1000 injectived && \
-    mkdir -p /home/injectived/.injectived/backups && \
-    chown -R injectived:injectived /home/injectived
+# ------------------------------------------------------------------
+# Create non-root user (do this AFTER installing binaries)
+# ------------------------------------------------------------------
+RUN useradd -m -s /bin/bash snapshot
+USER snapshot:snapshot
 
-USER injectived
-WORKDIR /home/injectived
+# Copy the compiled binary from the build stage (built to bin/snapshot-service)
+COPY --from=build --chown=snapshot:snapshot /build/bin/snapshot-service /usr/bin/snapshot-service
 
-# Copy the backup service binary
-COPY --from=builder /build/backup-service /usr/local/bin/backup-service
+# Copy injective binary and wasm library from build-injective stage
+COPY --chown=0:0 --from=build-injective /go/bin/injectived /usr/local/bin/injectived
+COPY --chown=0:0 --from=build-injective /root/libwasmvm.x86_64.so /lib/libwasmvm.x86_64.so
 
-# Environment variables (can be overridden)
-ENV BINARY=injectived
-ENV HOME_DIR=/home/injectived/.injectived
-ENV BACKUP_DIR=/home/injectived/.injectived/backups
-ENV STATUS_URL=http://localhost:26657/status
-ENV POLL_INTERVAL=5s
-ENV KEEP_BACKUPS=2
-ENV METRICS_PORT=9090
-ENV ZABBIX_PROXY=""
-ENV HOST=""
+# Verify the binary works
+RUN snapshot-service --help
 
-# Expose metrics port
-EXPOSE 9090
+# Persist snapshot data between runs
+VOLUME ["/home/snapshot/.snapshot"]
 
-# Health check
-HEALTHCHECK --interval=60s --timeout=5s --start-period=10s --retries=3 \
-    CMD test -d /home/injectived/.injectived/backups || exit 1
-
-ENTRYPOINT ["/usr/local/bin/backup-service"]
+# Entrypoint
+ENTRYPOINT ["/usr/bin/snapshot-service"]
